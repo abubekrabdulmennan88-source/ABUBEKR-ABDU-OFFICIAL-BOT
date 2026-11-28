@@ -58,6 +58,28 @@ def output_ok(amharic_text):
     return not any(b in amharic_text for b in BLOCKED_OUTPUT)
 
 
+# ---------- የሌሎች ቻናሎች ማስታወቂያ እና ሊንኮች ----------
+PROMO_MARKERS = [
+    "t.me/addlist", "t.me/+", "whatsapp.com", "wa.me/", "instagram.com",
+    "youtube.com", "youtu.be", "tiktok.com", "facebook.com",
+]
+URL_RE = re.compile(r"https?://\S+|t\.me/\S+|www\.\S+")
+MENTION_RE = re.compile(r"@\w{4,}")
+
+
+def is_promo(text):
+    low = text.lower()
+    return any(m in low for m in PROMO_MARKERS)
+
+
+def strip_links(text):
+    text = URL_RE.sub("", text)
+    text = MENTION_RE.sub("", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 # ---------- ቴሌግራም መላክ ----------
 def send(text):
     text = text.strip()
@@ -191,6 +213,11 @@ def translator_loop():
                     continue
                 new = sorted(p for p in posts if p[0] > last_seen[ch])
                 for pid, text in new:
+                    if is_promo(text):
+                        last_seen[ch] = pid
+                        print(f"{ch}#{pid}: skipped (promo/link to other channels)")
+                        continue
+                    text = strip_links(text)
                     if len(text) < 30:
                         last_seen[ch] = pid
                         print(f"{ch}#{pid}: skipped (too short)")
