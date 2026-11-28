@@ -4,7 +4,7 @@ import time
 import html
 import threading
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
@@ -13,7 +13,7 @@ TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = os.environ.get("CHANNEL", "@abubekrabdu_official")
 START_DATE = os.environ["START_DATE"]  # ለምሳሌ 2026-10-19 (የመጀመሪያው ቀን)
 
-SOURCES = ["shffaaaaa", "tratealcom"]   # ከነዚህ ቻናሎች ተርጉሞ ይለጥፋል
+SOURCES = ["shffaaaaa", "tratealcom", "Qetafelafanein", "RasaelAlquraan"]   # ከነዚህ ቻናሎች ተርጉሞ ይለጥፋል
 CHECK_EVERY = 600                       # በየ 10 ደቂቃ ይፈትሻል
 
 TZ = timezone(timedelta(hours=3))       # የኢትዮጵያ ሰዓት (UTC+3)
@@ -22,9 +22,6 @@ STORY_TIME = (21, 0)                    # ታሪክ: 9:00 PM (ማታ 3:00)
 MIN_WORDS = int(os.environ.get("MIN_WORDS", "0"))        # ለምሳሌ 80 ካደረግህ ከ80 ቃል በታች ያሉ አይለጠፉም
 MAX_WORDS = int(os.environ.get("MAX_WORDS", "100000"))   # ለምሳሌ 120
 WINDOW_MIN = 5                          # ከሰዓቱ በኋላ እስከ 5 ደቂቃ ውስጥ ይለጥፋል
-
-# ታሪኩ በcode block (COPY CODE) እንዲላክ ከፈለግህ True አድርግ
-STORY_AS_CODE = False
 
 API = f"https://api.telegram.org/bot{TOKEN}"
 
@@ -62,9 +59,7 @@ def output_ok(amharic_text):
 
 
 # ---------- ቴሌግራም መላክ ----------
-def send(text, code=True):
-    """code=True: በcode block (<pre>) ይልካል፣ COPY CODE ቁልፍ ይታያል።
-    code=False: ተራ ጽሁፍ ይልካል።"""
+def send(text):
     text = text.strip()
     while text:
         chunk = text[:4000]
@@ -72,13 +67,9 @@ def send(text, code=True):
             cut = chunk.rfind("\n")
             if cut > 1000:
                 chunk = chunk[:cut]
-        payload = {"chat_id": CHANNEL, "text": chunk}
-        if code:
-            payload["text"] = "<pre>" + html.escape(chunk) + "</pre>"
-            payload["parse_mode"] = "HTML"
         r = requests.post(
             f"{API}/sendMessage",
-            data=payload,
+            data={"chat_id": CHANNEL, "text": chunk},
             timeout=30,
         )
         if not r.ok:
@@ -102,18 +93,61 @@ def split_text(text, limit=1500):
     return parts
 
 
+_last_call = [0.0]
+
+
+def _pace():
+    # በጥያቄዎች መካከል ቢያንስ 3 ሰከንድ (429 ን ለመቀነስ)
+    wait = 3 - (time.time() - _last_call[0])
+    if wait > 0:
+        time.sleep(wait)
+    _last_call[0] = time.time()
+
+
+def _gtx(chunk):
+    r = requests.get(
+        "https://translate.googleapis.com/translate_a/single",
+        params={"client": "gtx", "sl": "auto", "tl": "am", "dt": "t", "q": chunk},
+        timeout=30,
+    )
+    r.raise_for_status()
+    return "".join(p[0] for p in r.json()[0] if p[0])
+
+
+def _chrome(chunk):
+    r = requests.get(
+        "https://clients5.google.com/translate_a/t",
+        params={"client": "dict-chrome-ex", "sl": "auto", "tl": "am", "q": chunk},
+        timeout=30,
+    )
+    r.raise_for_status()
+    data = r.json()
+    if isinstance(data, dict) and "sentences" in data:
+        return "".join(x.get("trans", "") for x in data["sentences"])
+    if isinstance(data, list) and data:
+        first = data[0]
+        return first[0] if isinstance(first, list) else str(first)
+    raise ValueError("unexpected translate response")
+
+
+def translate_chunk(chunk):
+    last_err = None
+    for attempt in range(3):
+        for fn in (_gtx, _chrome):
+            try:
+                _pace()
+                out = fn(chunk)
+                if out.strip():
+                    return out
+            except Exception as e:
+                last_err = e
+                print(f"translate {fn.__name__} attempt {attempt + 1}: {str(e)[:60]}")
+        time.sleep(15 * (attempt + 1))
+    raise last_err or RuntimeError("translation failed")
+
+
 def translate(text):
-    out = []
-    for chunk in split_text(text):
-        r = requests.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": "auto", "tl": "am", "dt": "t", "q": chunk},
-            timeout=30,
-        )
-        r.raise_for_status()
-        out.append("".join(p[0] for p in r.json()[0] if p[0]))
-        time.sleep(1)
-    return "".join(out).strip()
+    return "".join(translate_chunk(c) for c in split_text(text)).strip()
 
 
 # ---------- ከህዝብ ቻናል ፖስት ማምጣት ----------
@@ -141,6 +175,7 @@ def fetch_posts(channel):
 
 
 last_seen = {}
+fail_count = {}
 
 
 def translator_loop():
@@ -156,21 +191,32 @@ def translator_loop():
                     continue
                 new = sorted(p for p in posts if p[0] > last_seen[ch])
                 for pid, text in new:
-                    last_seen[ch] = max(last_seen[ch], pid)
                     if len(text) < 30:
+                        last_seen[ch] = pid
                         print(f"{ch}#{pid}: skipped (too short)")
                         continue
                     if not is_islamic(text):
+                        last_seen[ch] = pid
                         print(f"{ch}#{pid}: skipped (not islamic by filter)")
                         continue
-                    am = clean_amharic(translate(text))
+                    try:
+                        am = clean_amharic(translate(text))
+                    except Exception as e:
+                        n = fail_count.get((ch, pid), 0) + 1
+                        fail_count[(ch, pid)] = n
+                        print(f"{ch}#{pid}: translate failed ({n}/3): {str(e)[:60]}")
+                        if n >= 3:
+                            last_seen[ch] = pid  # ከ3 ሙከራ በኋላ ይዘለላል
+                            continue
+                        break  # በሚቀጥለው ዙር እንደገና ይሞክራል
+                    last_seen[ch] = pid
                     if am and output_ok(am):
                         ok = send(am)
                         print(f"{ch}#{pid}: translated and sent={ok}")
                     else:
                         print(f"{ch}#{pid}: skipped (blocked words in translation)")
             except Exception as e:
-                print("translator error:", ch, e)
+                print("translator error:", ch, str(e)[:100])
         time.sleep(CHECK_EVERY)
 
 
@@ -286,7 +332,7 @@ def scheduler_loop():
                     done.add(key)
                     if name == "story":
                         if day < len(story):
-                            send(story[day], code=STORY_AS_CODE)
+                            send(story[day])
                     else:
                         idx = day * len(DAILY_TIMES) + int(name[1:])
                         if idx < len(posts):
@@ -317,7 +363,7 @@ class Ping(BaseHTTPRequestHandler):
 def main():
     threading.Thread(target=translator_loop, daemon=True).start()
     threading.Thread(target=scheduler_loop, daemon=True).start()
-    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Ping).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Ping).serve_forever()
 
 
 if __name__ == "__main__":
