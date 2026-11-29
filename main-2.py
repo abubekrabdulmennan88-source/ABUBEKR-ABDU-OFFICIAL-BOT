@@ -371,6 +371,157 @@ def scheduler_loop():
         time.sleep(30)
 
 
+# ---------- ጥያቄና መልስ (ሰዎች ለቦቱ በግል ሲጠይቁ) ----------
+GEMINI_KEY = os.environ.get("GEMINI_KEY", "")
+# ሞዴሉ ከተቀየረ በ Google AI Studio የአሁኑን ስም ይመልከቱ፤ በ Render ላይ GEMINI_MODEL ብለህ መቀየር ትችላለህ
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
+QA_DAILY_LIMIT = 20       # አንድ ሰው በቀን ከፍተኛ ጥያቄ
+QA_MIN_GAP = 15           # በሁለት ጥያቄ መካከል ቢያንስ ሰከንድ
+
+QA_PROMPT = (
+    "አንተ ስለ እስልምና ጥያቄዎችን የምትመልስ ረዳት ነህ። "
+    "መልስ ከመስጠትህ በፊት ሁልጊዜ በድር ላይ ፈልግ። "
+    "በተለይ ከታማኝ የዓሊሞች ምንጮች ፈልግ፦ ኢብን ባዝ (binbaz.org.sa)፣ "
+    "ኢብን ዑሰይሚን (ibnothaimeen.com)፣ ኢብን ተይሚያ (መጅሙዑል ፈታዋ)፣ "
+    "እና islamqa.info። "
+    "በአማርኛ መልስ፤ መልስህ አጭር እና ግልጽ ይሁን። "
+    "የተጠቀምክበትን ዓሊም ስም ጥቀስ፤ አስፈላጊ ከሆነ ዋናውን የዐረብኛ ጽሑፍ አሳይ። "
+    "ዓሊሞች የተለያየ አስተያየት ካላቸው ሁሉንም ጥቀስ። "
+    "ምንጭ ካላገኘህ ወይም እርግጠኛ ካልሆንክ 'አላገኘሁም' በል፤ ከራስህ አትፍጠር። "
+    "ስለ ፍቺ፣ ውርስ፣ ወይም ሌላ ከባድ የግል ጉዳይ ከተጠየቅክ አጠቃላይ መረጃ ብቻ ስጥና "
+    "በአካል ዓሊም እንዲያማክሩ ንገራቸው።"
+)
+QA_DISCLAIMER = "\n\n⚠️ ይህ በ AI የተሰጠ መልስ ነው። ለዝርዝር ጉዳይ ዓሊም ያማክሩ።"
+QA_WELCOME = "ሰላም! ስለ እስልምና ጥያቄዎን ይጠይቁ፤ በድር ላይ ፈልጌ በአማርኛ እመልሳለሁ።"
+
+qa_hits = {}
+qa_slots = threading.Semaphore(3)
+
+
+def ask_gemini(question):
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent"
+    )
+    body = {
+        "system_instruction": {"parts": [{"text": QA_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": question}]}],
+        "tools": [{"google_search": {}}],   # Gemini ራሱ በ Google ላይ እንዲፈልግ
+    }
+    r = requests.post(
+        url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60
+    )
+    r.raise_for_status()
+    cand = r.json()["candidates"][0]
+    text = "".join(p.get("text", "") for p in cand["content"]["parts"]).strip()
+    if not text:
+        raise ValueError("empty answer")
+    chunks = cand.get("groundingMetadata", {}).get("groundingChunks", [])
+    links, seen = [], set()
+    for c in chunks:
+        web = c.get("web", {})
+        title, uri = web.get("title"), web.get("uri")
+        if title and title not in seen:
+            seen.add(title)
+            links.append(f"• {title}\n{uri}" if uri else f"• {title}")
+        if len(links) >= 3:
+            break
+    if links:
+        text += "\n\nምንጮች፦\n" + "\n".join(links)
+    return text
+
+
+def send_to(chat_id, text):
+    r = requests.post(
+        f"{API}/sendMessage",
+        data={"chat_id": chat_id, "text": text, "disable_web_page_preview": "true"},
+        timeout=30,
+    )
+    if not r.ok:
+        print("qa send error:", r.status_code, r.text[:150])
+    return r.ok
+
+
+def qa_allowed(uid):
+    now = time.time()
+    hits = [t for t in qa_hits.get(uid, []) if now - t < 86400]
+    if hits and now - hits[-1] < QA_MIN_GAP:
+        return False, "እባክዎ ጥቂት ሰከንድ ቆይተው እንደገና ይጠይቁ።"
+    if len(hits) >= QA_DAILY_LIMIT:
+        return False, "ዛሬ የሚፈቀደውን የጥያቄ ብዛት ጨርሰዋል፤ ነገ ይቀጥሉ።"
+    hits.append(now)
+    qa_hits[uid] = hits
+    return True, ""
+
+
+def qa_handle(msg):
+    try:
+        chat_id = msg["chat"]["id"]
+        uid = (msg.get("from") or {}).get("id", chat_id)
+        text = (msg.get("text") or "").strip()
+        if not text:
+            return
+        if text.startswith("/start"):
+            send_to(chat_id, QA_WELCOME)
+            return
+        if text.startswith("/"):
+            return
+        if len(text) > 1000:
+            send_to(chat_id, "ጥያቄው በጣም ረጅም ነው፤ እባክዎ አሳጥረው ይጠይቁ።")
+            return
+        ok, why = qa_allowed(uid)
+        if not ok:
+            send_to(chat_id, why)
+            return
+        requests.post(
+            f"{API}/sendChatAction",
+            data={"chat_id": chat_id, "action": "typing"},
+            timeout=15,
+        )
+        with qa_slots:
+            try:
+                answer = ask_gemini(text)
+            except Exception as e:
+                print("qa gemini error:", str(e)[:100])
+                send_to(chat_id, "ይቅርታ፣ አሁን መልስ መስጠት አልቻልኩም። ቆይተው ይሞክሩ።")
+                return
+        send_to(chat_id, answer[:3600] + QA_DISCLAIMER)
+        print("qa: answered one question")
+    except Exception as e:
+        print("qa handle error:", str(e)[:100])
+
+
+def qa_loop():
+    if not GEMINI_KEY:
+        print("qa: disabled (GEMINI_KEY is not set)")
+        return
+    try:
+        requests.post(f"{API}/deleteWebhook", timeout=30)
+    except Exception:
+        pass
+    print("qa: started, model =", GEMINI_MODEL)
+    offset = None
+    while True:
+        try:
+            params = {"timeout": 50, "allowed_updates": '["message"]'}
+            if offset:
+                params["offset"] = offset
+            r = requests.get(f"{API}/getUpdates", params=params, timeout=65)
+            if r.status_code == 409:
+                print("qa: 409 conflict (another program uses this bot token)")
+                time.sleep(30)
+                continue
+            r.raise_for_status()
+            for upd in r.json().get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message")
+                if msg and (msg.get("chat") or {}).get("type") == "private":
+                    threading.Thread(target=qa_handle, args=(msg,), daemon=True).start()
+        except Exception as e:
+            print("qa loop error:", str(e)[:100])
+            time.sleep(5)
+
+
 # ---------- Render እንዳይተኛ ትንሽ ሰርቨር ----------
 class Ping(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -390,6 +541,7 @@ class Ping(BaseHTTPRequestHandler):
 def main():
     threading.Thread(target=translator_loop, daemon=True).start()
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=qa_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Ping).serve_forever()
 
 
