@@ -160,20 +160,26 @@ TRANSLATE_PROMPT = (
 )
 
 
-def _gemini(chunk):
+def _gemini_post(body):
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_MODEL}:generateContent"
     )
+    r = requests.post(
+        url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60
+    )
+    if not r.ok:
+        # Google የሰጠውን ትክክለኛ ምክንያት በሎግ ለማሳየት
+        raise RuntimeError(f"gemini {r.status_code}: {r.text[:300]}")
+    return r.json()
+
+
+def _gemini(chunk):
     body = {
         "system_instruction": {"parts": [{"text": TRANSLATE_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": chunk}]}],
     }
-    r = requests.post(
-        url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60
-    )
-    r.raise_for_status()
-    cands = r.json().get("candidates")
+    cands = _gemini_post(body).get("candidates")
     if not cands:
         raise ValueError("gemini returned no answer")
     parts = (cands[0].get("content") or {}).get("parts") or []
@@ -194,7 +200,7 @@ def translate_chunk(chunk):
                     return out
             except Exception as e:
                 last_err = e
-                print(f"translate {fn.__name__} attempt {attempt + 1}: {str(e)[:60]}")
+                print(f"translate {fn.__name__} attempt {attempt + 1}: {str(e)[:300 if fn is _gemini else 60]}")
         time.sleep(15 * (attempt + 1))
     raise last_err or RuntimeError("translation failed")
 
@@ -406,6 +412,8 @@ def scheduler_loop():
 GEMINI_KEY = os.environ.get("GEMINI_KEY", "")
 # ሞዴሉ ከተቀየረ በ Google AI Studio የአሁኑን ስም ይመልከቱ፤ በ Render ላይ GEMINI_MODEL ብለህ መቀየር ትችላለህ
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+# በ Render ላይ QA_SEARCH = 0 ካደረግህ የ Google ፍለጋ መሣሪያ ይጠፋል (ፍለጋው ችግር ካመጣ ብቻ)
+QA_SEARCH = os.environ.get("QA_SEARCH", "1") != "0"
 QA_DAILY_LIMIT = 20       # አንድ ሰው በቀን ከፍተኛ ጥያቄ
 QA_MIN_GAP = 15           # በሁለት ጥያቄ መካከል ቢያንስ ሰከንድ
 
@@ -422,6 +430,13 @@ QA_PROMPT = (
     "ስለ ፍቺ፣ ውርስ፣ ወይም ሌላ ከባድ የግል ጉዳይ ከተጠየቅክ አጠቃላይ መረጃ ብቻ ስጥና "
     "በአካል ዓሊም እንዲያማክሩ ንገራቸው።"
 )
+QA_PROMPT_NO_SEARCH = (
+    "አንተ ስለ እስልምና ጥያቄዎችን የምትመልስ ረዳት ነህ። አሁን የድር ፍለጋ የለህም። "
+    "በአማርኛ አጭር እና ግልጽ መልስ ስጥ፤ ሰፊ ስምምነት ያለባቸውን መሠረታዊ ጉዳዮች ብቻ መልስ። "
+    "ዓሊም ወይም መጽሐፍ ስም እርግጠኛ ካልሆንክ አትጥቀስ፤ ከራስህ አትፍጠር። "
+    "እርግጠኛ ካልሆንክ 'አላገኘሁም፤ ዓሊም ያማክሩ' በል። "
+    "ስለ ፍቺ፣ ውርስ፣ ወይም ሌላ ከባድ የግል ጉዳይ በአካል ዓሊም እንዲያማክሩ ንገራቸው።"
+)
 QA_DISCLAIMER = "\n\n⚠️ ይህ በ AI የተሰጠ መልስ ነው። ለዝርዝር ጉዳይ ዓሊም ያማክሩ።"
 QA_WELCOME = "ሰላም! ስለ እስልምና ጥያቄዎን ይጠይቁ፤ በድር ላይ ፈልጌ በአማርኛ እመልሳለሁ።"
 
@@ -430,20 +445,15 @@ qa_slots = threading.Semaphore(3)
 
 
 def ask_gemini(question):
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent"
-    )
+    prompt = QA_PROMPT if QA_SEARCH else QA_PROMPT_NO_SEARCH
     body = {
-        "system_instruction": {"parts": [{"text": QA_PROMPT}]},
+        "system_instruction": {"parts": [{"text": prompt}]},
         "contents": [{"role": "user", "parts": [{"text": question}]}],
-        "tools": [{"google_search": {}}],   # Gemini ራሱ በ Google ላይ እንዲፈልግ
     }
-    r = requests.post(
-        url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60
-    )
-    r.raise_for_status()
-    cand = r.json()["candidates"][0]
+    if QA_SEARCH:
+        body["tools"] = [{"google_search": {}}]   # Gemini ራሱ በ Google ላይ እንዲፈልግ
+    data = _gemini_post(body)
+    cand = data["candidates"][0]
     text = "".join(p.get("text", "") for p in cand["content"]["parts"]).strip()
     if not text:
         raise ValueError("empty answer")
@@ -513,7 +523,7 @@ def qa_handle(msg):
             try:
                 answer = ask_gemini(text)
             except Exception as e:
-                print("qa gemini error:", str(e)[:100])
+                print("qa gemini error:", str(e)[:400])
                 send_to(chat_id, "ይቅርታ፣ አሁን መልስ መስጠት አልቻልኩም። ቆይተው ይሞክሩ።")
                 return
         send_to(chat_id, answer[:3600] + QA_DISCLAIMER)
