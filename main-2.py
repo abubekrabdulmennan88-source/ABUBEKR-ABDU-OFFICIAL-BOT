@@ -118,9 +118,9 @@ def split_text(text, limit=1500):
 _last_call = [0.0]
 
 
-def _pace():
-    # በጥያቄዎች መካከል ቢያንስ 3 ሰከንድ (429 ን ለመቀነስ)
-    wait = 3 - (time.time() - _last_call[0])
+def _pace(gap=3):
+    # በጥያቄዎች መካከል ቢያንስ gap ሰከንድ (429 ን ለመቀነስ)
+    wait = gap - (time.time() - _last_call[0])
     if wait > 0:
         time.sleep(wait)
     _last_call[0] = time.time()
@@ -152,14 +152,45 @@ def _chrome(chunk):
     raise ValueError("unexpected translate response")
 
 
+TRANSLATE_PROMPT = (
+    "ከዐረብኛ ወደ አማርኛ ተርጉም። ጽሑፉ የእስልምና ነው። "
+    "«الله» ን «አላህ»፣ «النبي ﷺ» ን «ነቢዩ ﷺ» ብለህ ተርጉም። "
+    "የቁርኣን አንቀጽ ከሆነ ትርጉሙን አማርኛ ጻፍ። "
+    "ምንም ማብራሪያ ወይም መግቢያ አትጨምር፤ ትርጉሙን ብቻ መልስ።"
+)
+
+
+def _gemini(chunk):
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent"
+    )
+    body = {
+        "system_instruction": {"parts": [{"text": TRANSLATE_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": chunk}]}],
+    }
+    r = requests.post(
+        url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60
+    )
+    r.raise_for_status()
+    cands = r.json().get("candidates")
+    if not cands:
+        raise ValueError("gemini returned no answer")
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts).strip()
+
+
 def translate_chunk(chunk):
     last_err = None
+    # GEMINI_KEY ካለ መጀመሪያ እሱን፤ ካልሆነ ነጻ የ Google አገልግሎቶችን
+    fns = ([_gemini] if GEMINI_KEY else []) + [_gtx, _chrome]
     for attempt in range(3):
-        for fn in (_gtx, _chrome):
+        for fn in fns:
             try:
-                _pace()
+                _pace(6 if fn is _gemini else 3)
                 out = fn(chunk)
                 if out.strip():
+                    print(f"translate ok via {fn.__name__}")
                     return out
             except Exception as e:
                 last_err = e
