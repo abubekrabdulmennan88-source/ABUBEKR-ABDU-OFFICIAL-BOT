@@ -438,7 +438,15 @@ QA_PROMPT_NO_SEARCH = (
     "ስለ ፍቺ፣ ውርስ፣ ወይም ሌላ ከባድ የግል ጉዳይ በአካል ዓሊም እንዲያማክሩ ንገራቸው።"
 )
 QA_DISCLAIMER = "\n\n⚠️ ይህ በ AI የተሰጠ መልስ ነው። ለዝርዝር ጉዳይ ዓሊም ያማክሩ።"
-QA_WELCOME = "ሰላም! ስለ እስልምና ጥያቄዎን ይጠይቁ፤ በድር ላይ ፈልጌ በአማርኛ እመልሳለሁ።"
+# ፍለጋ ሲጠፋ "ፈልጌ" የሚለው ቃል እውነት ስላልሆነ እንዲቀየር ተደርጓል
+if QA_SEARCH:
+    QA_WELCOME = "ሰላም! ስለ እስልምና ጥያቄዎን ይጠይቁ፤ በድር ላይ ፈልጌ በአማርኛ እመልሳለሁ።"
+else:
+    QA_WELCOME = "ሰላም! ስለ እስልምና ጥያቄዎን ይጠይቁ፤ በአማርኛ እመልሳለሁ።"
+
+# ቻናሉን እንዲቀላቀሉ የሚጋብዝ መልዕክት (በእያንዳንዱ መልስ እና በ /start ላይ ይታያል)
+CHANNEL_LINK = "https://t.me/abubekrabdu_official"
+QA_PROMO = "\n\n📢 ተጨማሪ ጠቃሚ እውቀቶችን ለማግኘት ቻናላችንን ይቀላቀሉ፦\n" + CHANNEL_LINK
 
 qa_hits = {}
 qa_slots = threading.Semaphore(3)
@@ -503,7 +511,7 @@ def qa_handle(msg):
         if not text:
             return
         if text.startswith("/start"):
-            send_to(chat_id, QA_WELCOME)
+            send_to(chat_id, QA_WELCOME + QA_PROMO)
             return
         if text.startswith("/"):
             return
@@ -526,7 +534,7 @@ def qa_handle(msg):
                 print("qa gemini error:", str(e)[:400])
                 send_to(chat_id, "ይቅርታ፣ አሁን መልስ መስጠት አልቻልኩም። ቆይተው ይሞክሩ።")
                 return
-        send_to(chat_id, answer[:3600] + QA_DISCLAIMER)
+        send_to(chat_id, answer[:3600] + QA_DISCLAIMER + QA_PROMO)
         print("qa: answered one question")
     except Exception as e:
         print("qa handle error:", str(e)[:100])
