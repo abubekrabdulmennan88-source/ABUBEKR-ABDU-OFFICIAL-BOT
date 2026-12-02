@@ -2,9 +2,11 @@ import os
 import re
 import time
 import html
+import base64
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse, parse_qs
 
 import requests
 
@@ -165,9 +167,14 @@ def _gemini_post(body):
         "https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_MODEL}:generateContent"
     )
-    r = requests.post(
-        url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60
-    )
+    for attempt in range(2):
+        r = requests.post(
+            url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60
+        )
+        if r.status_code == 429 and attempt == 0:
+            time.sleep(8)   # በደቂቃ ገደብ ከሆነ አንድ ጊዜ እንደገና ይሞክራል
+            continue
+        break
     if not r.ok:
         # Google የሰጠውን ትክክለኛ ምክንያት በሎግ ለማሳየት
         raise RuntimeError(f"gemini {r.status_code}: {r.text[:300]}")
@@ -412,11 +419,25 @@ def scheduler_loop():
 GEMINI_KEY = os.environ.get("GEMINI_KEY", "")
 # ሞዴሉ ከተቀየረ በ Google AI Studio የአሁኑን ስም ይመልከቱ፤ በ Render ላይ GEMINI_MODEL ብለህ መቀየር ትችላለህ
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-# በ Render ላይ QA_SEARCH = 0 ካደረግህ የ Google ፍለጋ መሣሪያ ይጠፋል (ፍለጋው ችግር ካመጣ ብቻ)
+# QA_SEARCH = 0 ካደረግህ የ Gemini የ Google ፍለጋ መሣሪያ ይጠፋል (ኮታ ችግር ካመጣ)
 QA_SEARCH = os.environ.get("QA_SEARCH", "1") != "0"
+# QA_SOURCES = 0 ካደረግህ ከ IslamQA ምንጭ ማምጣት ይጠፋል
+QA_SOURCES = os.environ.get("QA_SOURCES", "1") != "0"
 QA_DAILY_LIMIT = 20       # አንድ ሰው በቀን ከፍተኛ ጥያቄ
 QA_MIN_GAP = 15           # በሁለት ጥያቄ መካከል ቢያንስ ሰከንድ
 
+QA_PROMO = (
+    "\n\n📢 ለተጨማሪ ጠቃሚ እውቀቶች ቻናላችንን ይቀላቀሉ፦\n"
+    "https://t.me/" + CHANNEL.lstrip("@")
+)
+QA_DISCLAIMER = "\n\n⚠️ ይህ በ AI የተሰጠ መልስ ነው። ለዝርዝር ጉዳይ ዓሊም ያማክሩ።"
+QA_WELCOME = "ሰላም! ስለ እስልምና ጥያቄዎን ይጠይቁ፤ በአማርኛ እመልሳለሁ። ምንጭ ሲገኝ ሊንኩን እሰጣለሁ።"
+
+QA_CHAT_RULE = (
+    " ጥያቄው ስለ እስልምና ካልሆነ (ሰላምታ፣ ስለ አንተ፣ ወዘተ) መልስህን በ [[CHAT]] ጀምር፣ "
+    "ከዚያ በአጭሩ መልስና ስለ እስልምና ጥያቄ ብቻ እንደምትመልስ ጨምር። "
+    "ስለ እስልምና ከሆነ [[CHAT]] አትጻፍ።"
+)
 QA_PROMPT = (
     "አንተ ስለ እስልምና ጥያቄዎችን የምትመልስ ረዳት ነህ። "
     "መልስ ከመስጠትህ በፊት ሁልጊዜ በድር ላይ ፈልግ። "
@@ -429,27 +450,73 @@ QA_PROMPT = (
     "ምንጭ ካላገኘህ ወይም እርግጠኛ ካልሆንክ 'አላገኘሁም' በል፤ ከራስህ አትፍጠር። "
     "ስለ ፍቺ፣ ውርስ፣ ወይም ሌላ ከባድ የግል ጉዳይ ከተጠየቅክ አጠቃላይ መረጃ ብቻ ስጥና "
     "በአካል ዓሊም እንዲያማክሩ ንገራቸው።"
-)
+) + QA_CHAT_RULE
 QA_PROMPT_NO_SEARCH = (
     "አንተ ስለ እስልምና ጥያቄዎችን የምትመልስ ረዳት ነህ። አሁን የድር ፍለጋ የለህም። "
     "በአማርኛ አጭር እና ግልጽ መልስ ስጥ፤ ሰፊ ስምምነት ያለባቸውን መሠረታዊ ጉዳዮች ብቻ መልስ። "
     "ዓሊም ወይም መጽሐፍ ስም እርግጠኛ ካልሆንክ አትጥቀስ፤ ከራስህ አትፍጠር። "
     "እርግጠኛ ካልሆንክ 'አላገኘሁም፤ ዓሊም ያማክሩ' በል። "
     "ስለ ፍቺ፣ ውርስ፣ ወይም ሌላ ከባድ የግል ጉዳይ በአካል ዓሊም እንዲያማክሩ ንገራቸው።"
+) + QA_CHAT_RULE
+QA_CLASSIFY_PROMPT = (
+    "የተጠቃሚውን መልእክት ተመልከት። ስለ እስልምና ሃይማኖታዊ ጉዳይ "
+    "(ፊቅህ፣ ዐቂዳ፣ ሐዲስ፣ ቁርኣን፣ አምልኮ፣ ሥነ ምግባር) ጥያቄ ከሆነ "
+    "ለ islamqa.info የሚሆኑ 3-6 የዐረብኛ የፍለጋ ቃላትን ብቻ ጻፍ። "
+    "ሰላምታ፣ ስለ አንተ፣ ወይም ከእስልምና ጋር ያልተያያዘ ከሆነ በትክክል CHAT ብቻ ጻፍ። "
+    "ሌላ ምንም አትጨምር።"
 )
-QA_DISCLAIMER = "\n\n⚠️ ይህ በ AI የተሰጠ መልስ ነው። ለዝርዝር ጉዳይ ዓሊም ያማክሩ።"
-# ፍለጋ ሲጠፋ "ፈልጌ" የሚለው ቃል እውነት ስላልሆነ እንዲቀየር ተደርጓል
-if QA_SEARCH:
-    QA_WELCOME = "ሰላም! ስለ እስልምና ጥያቄዎን ይጠይቁ፤ በድር ላይ ፈልጌ በአማርኛ እመልሳለሁ።"
-else:
-    QA_WELCOME = "ሰላም! ስለ እስልምና ጥያቄዎን ይጠይቁ፤ በአማርኛ እመልሳለሁ።"
-
-# ቻናሉን እንዲቀላቀሉ የሚጋብዝ መልዕክት (በእያንዳንዱ መልስ እና በ /start ላይ ይታያል)
-CHANNEL_LINK = "https://t.me/abubekrabdu_official"
-QA_PROMO = "\n\n📢 ተጨማሪ ጠቃሚ እውቀቶችን ለማግኘት ቻናላችንን ይቀላቀሉ፦\n" + CHANNEL_LINK
+QA_PROMPT_SOURCES = (
+    "ከዚህ በታች ከ islamqa.info የተወሰዱ ምንጮች ተሰጥተሃል። ተጠቃሚውን በአማርኛ መልስ፤ "
+    "መልስህ ከነዚህ ምንጮች ብቻ መሆን አለበት፣ ከራስህ አትጨምር። "
+    "መልሱን አጭርና ግልጽ አድርግ፤ የዓሊሙን ስም ምንጩ ውስጥ ካለ ጥቀስ፣ "
+    "ዓሊሞች የተለያየ አስተያየት ካላቸው ሁሉንም ጥቀስ። "
+    "ምንጮቹ ጥያቄውን የማይመልሱ ከሆነ 'በምንጮቹ ውስጥ መልስ አላገኘሁም፤ ዓሊም ያማክሩ' ብለህ መልስ። "
+    "ስለ ፍቺ፣ ውርስ ወይም ከባድ የግል ጉዳይ በአካል ዓሊም እንዲያማክሩ ንገራቸው።"
+)
 
 qa_hits = {}
 qa_slots = threading.Semaphore(3)
+
+UA = {"User-Agent": "Mozilla/5.0"}
+ISLAMQA = "https://islamqa.info"
+
+
+def _gemini_text(system, user):
+    body = {
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+    }
+    cands = _gemini_post(body).get("candidates")
+    if not cands:
+        raise ValueError("gemini returned no answer")
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts).strip()
+
+
+def islamqa_search(query):
+    r = requests.get(
+        f"{ISLAMQA}/ar/search", params={"q": query}, headers=UA, timeout=30
+    )
+    r.raise_for_status()
+    ids = []
+    for m in re.finditer(r"/ar/answers/(\d+)", r.text):
+        if m.group(1) not in ids:
+            ids.append(m.group(1))
+    return ids[:3]
+
+
+def islamqa_fetch(aid):
+    r = requests.get(f"{ISLAMQA}/ar/answers/{aid}", headers=UA, timeout=30)
+    r.raise_for_status()
+    t = re.sub(r"(?is)<(script|style|nav|header|footer|noscript)\b.*?</\1>", " ", r.text)
+    t = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</h[1-6]>|</div>", "\n", t)
+    t = html.unescape(re.sub(r"<[^>]+>", " ", t))
+    t = re.sub(r"[ \t\u00a0]+", " ", t)
+    t = re.sub(r"\n\s*\n+", "\n\n", t).strip()
+    i = t.find("السؤال")
+    if i != -1:
+        t = t[i:]
+    return t[:3500]
 
 
 def ask_gemini(question):
@@ -480,6 +547,42 @@ def ask_gemini(question):
     return text
 
 
+def answer_question(question):
+    """መጀመሪያ ከ IslamQA ምንጭ ለማምጣት ይሞክራል፤ ካልተሳካ ወደ ተራ የ Gemini መልስ ይመለሳል።"""
+    if QA_SOURCES:
+        try:
+            q = _gemini_text(QA_CLASSIFY_PROMPT, question).strip().splitlines()[0][:100]
+            if q.upper().startswith("CHAT"):
+                return ask_gemini(question)
+            docs = []
+            for aid in islamqa_search(q)[:2]:
+                try:
+                    txt = islamqa_fetch(aid)
+                    if len(txt) > 200:
+                        docs.append((aid, txt))
+                except Exception as e:
+                    print("qa sources fetch error:", aid, str(e)[:80])
+            if docs:
+                src = "\n\n".join(
+                    f"[ምንጭ {n}: islamqa.info/ar/answers/{aid}]\n{txt}"
+                    for n, (aid, txt) in enumerate(docs, 1)
+                )
+                text = _gemini_text(
+                    QA_PROMPT_SOURCES, f"ጥያቄ: {question}\n\nምንጮች:\n{src}"
+                )
+                if text:
+                    if "አላገኘሁም" not in text:
+                        text += "\n\nምንጮች (IslamQA)፦\n" + "\n".join(
+                            f"• {ISLAMQA}/ar/answers/{aid}" for aid, _ in docs
+                        )
+                    print(f"qa sources: used {len(docs)} source(s), query: {q}")
+                    return text
+            print("qa sources: nothing usable, query:", q)
+        except Exception as e:
+            print("qa sources error:", str(e)[:300])
+    return ask_gemini(question)
+
+
 def send_to(chat_id, text):
     r = requests.post(
         f"{API}/sendMessage",
@@ -501,6 +604,23 @@ def qa_allowed(uid):
     hits.append(now)
     qa_hits[uid] = hits
     return True, ""
+
+
+def qa_source_test(chat_id, query):
+    """የራስህ ሙከራ: /source ጥያቄ — ምንጭ ፍለጋው ከ Render እንደሚሠራ ያሳያል"""
+    try:
+        routed = _gemini_text(QA_ROUTER_PROMPT, query).strip()
+        kw = routed.split(":", 1)[1].strip() if routed.lower().startswith("search:") else query
+        urls, notes = find_sources(kw)
+        lines = [f"ቁልፍ ቃላት: {kw}"] + notes + [f"ገጾች: {len(urls)}"]
+        for u in urls:
+            try:
+                lines.append(f"{len(fetch_page_text(u))} ፊደል | {u}")
+            except Exception as e:
+                lines.append(f"ስህተት {str(e)[:50]} | {u}")
+        send_to(chat_id, "\n".join(lines))
+    except Exception as e:
+        send_to(chat_id, f"ስህተት: {str(e)[:300]}")
 
 
 def qa_handle(msg):
@@ -529,12 +649,15 @@ def qa_handle(msg):
         )
         with qa_slots:
             try:
-                answer = ask_gemini(text)
+                answer = answer_question(text)
             except Exception as e:
                 print("qa gemini error:", str(e)[:400])
                 send_to(chat_id, "ይቅርታ፣ አሁን መልስ መስጠት አልቻልኩም። ቆይተው ይሞክሩ።")
                 return
-        send_to(chat_id, answer[:3600] + QA_DISCLAIMER + QA_PROMO)
+        is_chat = "[[CHAT]]" in answer
+        answer = answer.replace("[[CHAT]]", "").strip()
+        tail = "" if is_chat else QA_DISCLAIMER
+        send_to(chat_id, answer[:3500] + tail + QA_PROMO)
         print("qa: answered one question")
     except Exception as e:
         print("qa handle error:", str(e)[:100])
@@ -548,7 +671,7 @@ def qa_loop():
         requests.post(f"{API}/deleteWebhook", timeout=30)
     except Exception:
         pass
-    print("qa: started, model =", GEMINI_MODEL)
+    print("qa: started, model =", GEMINI_MODEL, "| sources =", QA_SOURCES)
     offset = None
     while True:
         try:
