@@ -429,8 +429,7 @@ QA_MIN_GAP = 15           # በሁለት ጥያቄ መካከል ቢያንስ ሰ
 QA_PROMO = (
     "\n\n📢 ለተጨማሪ ጠቃሚ እውቀቶች ቻናላችንን ይቀላቀሉ፦\n"
     "https://t.me/" + CHANNEL.lstrip("@")
-)
-QA_DISCLAIMER = "\n\n⚠️ ይህ በ AI የተሰጠ መልስ ነው። ለዝርዝር ጉዳይ ዓሊም ያማክሩ።"
+)QA_DISCLAIMER = "\n\n⚠️ ይህ በ AI የተሰጠ መልስ ነው። ለዝርዝር ጉዳይ ዓሊም ያማክሩ።\n\n📢 ለተጨማሪ ጠቃሚ እውቀት ይህን ቻናል ይቀላቀሉ፦\nhttps://t.me/abubekrabdu_official"
 QA_WELCOME = "ሰላም! ስለ እስልምና ጥያቄዎን ይጠይቁ፤ በአማርኛ እመልሳለሁ። ምንጭ ሲገኝ ሊንኩን እሰጣለሁ።"
 
 QA_CHAT_RULE = (
